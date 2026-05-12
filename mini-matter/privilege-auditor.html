@@ -326,7 +326,22 @@ document.getElementById("run-llm-all").addEventListener("click", async () => {
 
 // ---------- go ----------
 try {
-  render();
+  if (typeof FILES === "undefined") {
+    document.getElementById("report").innerHTML = `
+      <div style="border:2px solid #c00; background:#fff5f5; padding:1em; border-radius:4px;">
+        <h2 style="margin-top:0; color:#c00;">Companion file not loaded</h2>
+        <p>This page needs <code>files.js</code> in the <b>same folder</b> as
+        <code>privilege-auditor.html</code>, but the browser couldn't find it.</p>
+        <p><b>Most common cause (Windows):</b> you opened the HTML from <i>inside</i> the
+        ZIP file without extracting it first. Windows shows zip contents like a folder, but
+        it's not a real folder — companion files don't load.</p>
+        <p><b>Fix:</b> Go back to your Downloads folder, <b>right-click the ZIP file</b>,
+        choose <b>"Extract All…"</b>, click <b>Extract</b>, then open the newly-created
+        regular folder and double-click <code>privilege-auditor.html</code> from there.</p>
+      </div>`;
+  } else {
+    render();
+  }
 } catch (e) {
   document.getElementById("report").innerHTML = "<pre style='color:red'>" + e.stack + "</pre>";
 }
