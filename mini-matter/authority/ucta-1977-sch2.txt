@@ -1,0 +1,39 @@
+Unfair Contract Terms Act 1977, Schedule 2 — "Guidelines" for
+Application of Reasonableness Test
+(Sections 11(2) and 24(2))
+
+Source: https://www.legislation.gov.uk/ukpga/1977/50/schedule/2
+
+The matters to which regard is to be had in particular for the
+purposes of sections 6(1A), 7(1A) and (4), 20 and 21 are any of the
+following which appear to be relevant —
+
+    (a) the strength of the bargaining positions of the parties
+        relative to each other, taking into account (among other
+        things) alternative means by which the customer's requirements
+        could have been met;
+
+    (b) whether the customer received an inducement to agree to the
+        term, or in accepting it had an opportunity of entering into a
+        similar contract with other persons, but without having a
+        similar term;
+
+    (c) whether the customer knew or ought reasonably to have known of
+        the existence and the extent of the term (having regard, among
+        other things, to any custom of the trade and any previous
+        course of dealing between the parties);
+
+    (d) where the term excludes or restricts any relevant liability if
+        some condition was not complied with, whether it was
+        reasonable at the time of the contract to expect that
+        compliance with that condition would be practicable;
+
+    (e) whether the goods were manufactured, processed or adapted to
+        the special order of the customer.
+
+[The reference to ss. 6(1A), 7(1A) and (4) was substituted by the
+Consumer Rights Act 2015 (c. 15), s. 100(5), Sch. 4 para. 27 (in
+force 1 October 2015 for specified purposes; 1 October 2016 in so
+far as not already in force). Although Schedule 2 is technically
+directed at sections 6, 7, 20 and 21, courts routinely apply the
+guidelines by analogy when assessing reasonableness under section 3.]
