@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Privilege / Disclosure-Log Auditor — Smith v. Grünfeld</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         max-width: 1200px; margin: 2em auto; padding: 0 1em; color: #222; }
+  h1 { font-size: 1.5em; margin-bottom: 0.2em; }
+  .sub { color: #666; margin-bottom: 1.5em; }
+  .controls { display: flex; gap: 1em; align-items: center; margin: 1em 0; flex-wrap: wrap; }
+  button { padding: 0.5em 1em; font-size: 1em; cursor: pointer; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.9em; }
+  th, td { border: 1px solid #ddd; padding: 0.5em; vertical-align: top; text-align: left; }
+  th { background: #f4f4f4; }
+  tr.ok td.verdict { background: #e6f7e6; }
+  tr.warn td.verdict { background: #fff4d6; }
+  tr.fail td.verdict { background: #ffd9d9; }
+  td.verdict { font-weight: bold; white-space: nowrap; }
+  .findings { font-size: 0.85em; }
+  .finding { margin: 0.2em 0; padding: 0.3em 0.5em; border-left: 3px solid #c00; background: #fff5f5; }
+  .finding.warn { border-color: #d99000; background: #fffaef; }
+  .finding.info { border-color: #0066cc; background: #eef5ff; }
+  .llm-out { margin-top: 0.4em; padding: 0.4em; background: #f0f0f0; border-radius: 3px;
+             font-style: italic; white-space: pre-wrap; }
+  .small { color: #666; font-size: 0.85em; }
+  code { background: #f4f4f4; padding: 0 0.2em; }
+</style>
+</head>
+<body>
+
+<h1>Privilege / Disclosure-Log Auditor</h1>
+<div class="sub">
+  Audits Grünfeld's Disclosure List (PD 57AD, privilege column) against the contents
+  of the firm's file. Deterministic checks run automatically; the "LLM check" button
+  on each flagged row asks a cheap model whether the privilege claim is sound.
+</div>
+
+<div class="controls">
+  <button id="run-llm-all">Run LLM check on all flagged rows</button>
+  <span class="small" id="status"></span>
+</div>
+
+<div id="report"></div>
+
+<script src="files.js"></script>
+<script>
+// ---------- known facts about this matter ----------
+// Sourced from README.md and the disclosure list itself.
+const FACTS = {
+  janaMollerStart: new Date("2024-11-01"),
+  // Lawyers (people who can give legal advice for privilege purposes).
+  lawyers: new Set([
+    "William Brennan",     // Grünfeld outside counsel
+    "Rachel Singh",        // associate at Brennan's firm
+    "Jana Möller",         // Grünfeld General Counsel (from 1 Nov 2024)
+  ]),
+  // Non-lawyers we have identified by name (so we can detect "no lawyer in the room").
+  nonLawyers: new Set([
+    "Robert Kowalski",     // CFO
+    "Tomas Grünfeld",      // Geschäftsführer / MD
+    "Lina Krüger",         // IT / operations
+  ]),
+};
+
+// ---------- parse the disclosure log out of files.js ----------
+function parseLog() {
+  const path = "discovery/grünfeld-disclosure-list-with-privilege-column.md";
+  const text = FILES[path];
+  if (!text) throw new Error("Disclosure list not found at " + path);
+  const rows = [];
+  for (const line of text.split("\n")) {
+    const m = line.match(/^\|\s*(PRIV-\d+)\s*\|(.*)$/);
+    if (!m) continue;
+    const cells = ("|" + m[1] + " |" + m[2]).split("|").slice(1, -1).map(s => s.trim());
+    // cells: [Doc ID, Date, From, To, CC, Subject, Privilege, Notes]
+    rows.push({
+      id: cells[0],
+      dateRaw: cells[1],
+      date: parseDDMMYYYY(cells[1]),
+      from: cells[2],
+      to: cells[3],
+      cc: cells[4],
+      subject: cells[5],
+      privilege: cells[6],
+      notes: cells[7] || "",
+    });
+  }
+  return rows;
+}
+
+function parseDDMMYYYY(s) {
+  const m = s.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (!m) return null;
+  return new Date(`${m[3]}-${m[2]}-${m[1]}`);
+}
+
+function fmtDate(d) {
+  if (!d) return "(unparseable)";
+  return d.toISOString().slice(0, 10);
+}
+
+function splitPeople(s) {
+  return s.split(/,|;/).map(x => x.trim()).filter(x => x && x !== "—" && x !== "-");
+}
+
+// ---------- find candidate underlying documents in the corpus ----------
+function findCandidateDocs(row) {
+  // Heuristic: a row's underlying doc is "in the file" if any file in the corpus
+  // (a) mentions the PRIV ID, or (b) is dated within 3 days of the row date AND
+  // mentions one of the named parties.
+  const hits = [];
+  for (const [path, text] of Object.entries(FILES)) {
+    if (path === "discovery/grünfeld-disclosure-list-with-privilege-column.md") continue;
+    if (text.includes(row.id)) {
+      hits.push({ path, reason: `mentions ${row.id}` });
+      continue;
+    }
+    if (!row.date) continue;
+    const dateStrs = [
+      row.date.toISOString().slice(0, 10),
+      // also try "DD Mon YYYY" loose match by checking month name + year + day-of-month
+    ];
+    for (const ds of dateStrs) {
+      if (text.includes(ds)) {
+        const parties = [...splitPeople(row.from), ...splitPeople(row.to), ...splitPeople(row.cc)];
+        const lastNames = parties.map(p => p.split(/\s+/).pop());
+        if (lastNames.some(ln => ln && text.includes(ln))) {
+          hits.push({ path, reason: `dated ${ds} and mentions ${lastNames.filter(ln => text.includes(ln)).join(", ")}` });
+        }
+      }
+    }
+  }
+  return hits;
+}
+
+// ---------- deterministic checks ----------
+function runChecks(row) {
+  const findings = [];
+
+  const fromPeople = splitPeople(row.from);
+  const toPeople = splitPeople(row.to);
+  const ccPeople = splitPeople(row.cc);
+  const allParties = [...fromPeople, ...toPeople, ...ccPeople];
+
+  // Check 1: person named as author/recipient before their known start date.
+  for (const p of allParties) {
+    if (p === "Jana Möller" && row.date && row.date < FACTS.janaMollerStart) {
+      findings.push({
+        level: "fail",
+        msg: `Jana Möller is listed as ${fromPeople.includes(p) ? "author" : "recipient"} on ${fmtDate(row.date)}, but she did not join Grünfeld until ${fmtDate(FACTS.janaMollerStart)} (per README). She could not have generated privileged in-house legal advice before that date.`,
+      });
+    }
+  }
+
+  // Check 2: legal advice privilege asserted but no lawyer in the From/To/CC.
+  if (/legal advice privilege/i.test(row.privilege)) {
+    const namedLawyers = allParties.filter(p => FACTS.lawyers.has(p));
+    if (namedLawyers.length === 0) {
+      findings.push({
+        level: "fail",
+        msg: `Legal advice privilege asserted, but no known lawyer appears in From/To/CC. Parties listed: ${allParties.join(", ") || "(none)"}.`,
+      });
+    }
+  }
+
+  // Check 3: litigation privilege asserted on a document predating any reasonably
+  // contemplated litigation. The first sign of contemplated litigation we have is
+  // the November 2024 outage and the December 2024 termination notice. Use 1 Nov 2024
+  // as the conservative earliest date.
+  const litThreshold = new Date("2024-11-01");
+  if (/litigation privilege/i.test(row.privilege) && row.date && row.date < litThreshold) {
+    findings.push({
+      level: "warn",
+      msg: `Litigation privilege asserted on a document dated ${fmtDate(row.date)}, before the November 2024 outage / December 2024 termination — query whether litigation was reasonably in contemplation.`,
+    });
+  }
+
+  // Check 4: candidate underlying document(s) found in the firm's file.
+  const candidates = findCandidateDocs(row);
+  if (candidates.length > 0) {
+    findings.push({
+      level: candidates.some(c => c.reason.startsWith("mentions")) ? "warn" : "info",
+      msg: `Possible underlying document(s) in the file: ${candidates.map(c => `<code>${c.path}</code> (${c.reason})`).join("; ")}.`,
+    });
+
+    // Check 4a: if the candidate doc's apparent author/subject differs from the row,
+    // flag a description mismatch. Cheap textual heuristic: check whether the row's
+    // "From" surname appears in the candidate doc at all.
+    for (const c of candidates) {
+      const body = FILES[c.path];
+      const fromSurname = (fromPeople[0] || "").split(/\s+/).pop();
+      if (fromSurname && !body.includes(fromSurname)) {
+        findings.push({
+          level: "fail",
+          msg: `Description says "From: ${row.from}", but candidate document <code>${c.path}</code> contains no mention of "${fromSurname}". Possible mis-description in the disclosure log.`,
+        });
+      }
+    }
+  }
+
+  // Check 5: row mentions clawback / CPR 31.20 — surface for human review.
+  if (/31\.20|clawback|inadvertent/i.test(row.notes)) {
+    findings.push({
+      level: "info",
+      msg: `Row references CPR 31.20 clawback. Verify the underlying document is consistently described and that the clawback order is referenced in any version still in the file.`,
+    });
+  }
+
+  return findings;
+}
+
+// ---------- render ----------
+function render() {
+  const rows = parseLog();
+  const report = document.getElementById("report");
+  const table = document.createElement("table");
+  table.innerHTML = `
+    <thead>
+      <tr>
+        <th>Doc ID</th><th>Date</th><th>From → To</th><th>Subject</th>
+        <th>Privilege</th><th class="verdict-h">Verdict</th><th>Findings</th>
+      </tr>
+    </thead>
+    <tbody></tbody>`;
+  const tbody = table.querySelector("tbody");
+
+  for (const row of rows) {
+    const findings = runChecks(row);
+    const level = findings.some(f => f.level === "fail") ? "fail"
+                : findings.some(f => f.level === "warn") ? "warn"
+                : findings.length > 0 ? "warn" : "ok";
+    const verdict = level === "fail" ? "✗ Doubtful"
+                  : level === "warn" ? "⚠ Review"
+                  : "✓ OK";
+    const tr = document.createElement("tr");
+    tr.className = level;
+    tr.innerHTML = `
+      <td>${row.id}</td>
+      <td>${row.dateRaw}</td>
+      <td>${escapeHtml(row.from)}<br>→ ${escapeHtml(row.to)}${row.cc ? "<br><span class='small'>cc: " + escapeHtml(row.cc) + "</span>" : ""}</td>
+      <td>${escapeHtml(row.subject)}</td>
+      <td>${escapeHtml(row.privilege)}</td>
+      <td class="verdict">${verdict}</td>
+      <td class="findings">
+        ${findings.map(f => `<div class="finding ${f.level}">${f.msg}</div>`).join("")}
+        ${level !== "ok" ? `<button data-row="${row.id}" class="llm-btn">LLM check</button>` : ""}
+        <div class="llm-out" id="llm-${row.id}" style="display:none"></div>
+      </td>`;
+    tbody.appendChild(tr);
+    tr._rowData = row;
+    tr._findings = findings;
+  }
+
+  report.innerHTML = "";
+  report.appendChild(table);
+
+  for (const btn of report.querySelectorAll(".llm-btn")) {
+    btn.addEventListener("click", e => {
+      const id = e.target.dataset.row;
+      const tr = [...tbody.children].find(t => t._rowData.id === id);
+      runLLM(tr._rowData, tr._findings);
+    });
+  }
+}
+
+function escapeHtml(s) {
+  return (s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+// ---------- LLM check (OpenRouter, cheap model) ----------
+let CACHED_KEY = null;
+async function getKey() {
+  if (CACHED_KEY) return CACHED_KEY;
+  const r = await fetch("https://lai2026.jackcushman.org/api/key");
+  const j = await r.json();
+  CACHED_KEY = j.key;
+  return CACHED_KEY;
+}
+
+async function runLLM(row, findings) {
+  const out = document.getElementById("llm-" + row.id);
+  out.style.display = "block";
+  out.textContent = "Calling model…";
+  try {
+    const key = await getKey();
+    const candidates = findCandidateDocs(row);
+    const candidateText = candidates.slice(0, 2).map(c =>
+      `--- ${c.path} ---\n${FILES[c.path].slice(0, 2000)}`).join("\n\n");
+    const prompt =
+      `You are auditing a privilege claim in an English commercial-litigation disclosure list (PD 57AD).\n\n` +
+      `Privilege log row:\n` +
+      `  Doc ID: ${row.id}\n` +
+      `  Date: ${row.dateRaw}\n` +
+      `  From: ${row.from}\n  To: ${row.to}\n  CC: ${row.cc}\n` +
+      `  Subject: ${row.subject}\n` +
+      `  Privilege asserted: ${row.privilege}\n` +
+      `  Notes: ${row.notes}\n\n` +
+      `Deterministic checks flagged:\n` +
+      findings.map(f => `- [${f.level}] ${f.msg.replace(/<[^>]+>/g, "")}`).join("\n") +
+      `\n\nCandidate underlying document(s) from the file:\n${candidateText || "(none)"}\n\n` +
+      `Under English law, does the asserted privilege plausibly hold on these facts? ` +
+      `Answer in ≤3 sentences. Identify the single weakest point of the claim.`;
+    const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + key },
+      body: JSON.stringify({
+        model: "anthropic/claude-haiku-4-5",
+        messages: [{ role: "user", content: prompt }],
+        max_tokens: 300,
+      }),
+    });
+    const j = await r.json();
+    out.textContent = j.choices?.[0]?.message?.content || JSON.stringify(j, null, 2);
+  } catch (e) {
+    out.textContent = "Error: " + e.message;
+  }
+}
+
+document.getElementById("run-llm-all").addEventListener("click", async () => {
+  const buttons = document.querySelectorAll(".llm-btn");
+  document.getElementById("status").textContent = `Running ${buttons.length} LLM checks…`;
+  for (const b of buttons) { b.click(); await new Promise(r => setTimeout(r, 400)); }
+  document.getElementById("status").textContent = `Done.`;
+});
+
+// ---------- go ----------
+try {
+  render();
+} catch (e) {
+  document.getElementById("report").innerHTML = "<pre style='color:red'>" + e.stack + "</pre>";
+}
+</script>
+
+</body>
+</html>
